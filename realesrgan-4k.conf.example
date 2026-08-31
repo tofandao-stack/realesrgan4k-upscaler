@@ -1,0 +1,34 @@
+# Copy this file to realesrgan-4k.conf and set the two paths for your machine.
+# This file uses Bash syntax, so $HOME can be used in paths.
+
+# Path to the Real-ESRGAN NCNN Vulkan executable.
+REALESRGAN="$HOME/Applications/Real-ESRGAN-ncnn-vulkan/src/build/realesrgan-ncnn-vulkan"
+
+# Directory containing the .param and .bin model files.
+MODELS="$HOME/Applications/RealESRGAN-NCNN/models"
+
+# Model passed to realesrgan-ncnn-vulkan. UPSCALE_FACTOR must match its scale.
+MODEL_NAME="realesrgan-plus-x2"
+UPSCALE_FACTOR=2
+
+# Real-ESRGAN / GPU settings.
+GPU=0
+TILE=1024
+# load:process:save threads. Keep the middle value low with large tiles.
+JOBS="1:1:2"
+TTA=0
+WORKERS=1
+WORKER_STAGGER_SECONDS=4
+WORKER_RETRIES=3
+MIN_TILE=128
+TILE_STEP=128
+
+# ffmpeg output settings.
+CRF=8
+PRESET="slow"
+
+# Retain extracted frames and work directories after a failed run (1=yes).
+KEEP_TEMP_ON_ERROR=1
+
+# Extensions included by ALL mode. Use lowercase entries without a leading dot.
+VIDEO_EXTENSIONS=(mp4 mov mkv avi m4v webm flv wmv ts m2ts)

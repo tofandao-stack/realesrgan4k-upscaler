@@ -1,0 +1,749 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+# ============================================================
+# Console timestamps
+# ============================================================
+# Every line written to stdout/stderr from here on gets a
+# "[YYYY-MM-DD HH:MM:SS]" prefix. This also covers the per-file
+# subshells (process_video runs in one per file), since they
+# inherit these redirected file descriptors.
+exec > >(while IFS= read -r LINE; do printf '[%(%Y-%m-%d %H:%M:%S)T] %s\n' -1 "$LINE"; done) 2>&1
+
+# ============================================================
+# Configuration
+# ============================================================
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+CONFIG_FILE="${REALESRGAN_CONFIG:-$SCRIPT_DIR/realesrgan-4k.conf}"
+
+if [[ ! -r "$CONFIG_FILE" ]]; then
+    echo "ERROR: Configuration file not found or not readable: $CONFIG_FILE" >&2
+    echo "Copy $SCRIPT_DIR/realesrgan-4k.conf.example to $SCRIPT_DIR/realesrgan-4k.conf and edit it." >&2
+    echo "You can also set REALESRGAN_CONFIG to use a config file elsewhere." >&2
+    exit 1
+fi
+
+# The configuration file is Bash syntax and is intentionally sourced so paths
+# such as "$HOME/..." work naturally. Only use a configuration file you trust.
+# shellcheck disable=SC1090
+source "$CONFIG_FILE"
+
+# ============================================================
+# Functions
+# ============================================================
+
+SUCCESS=0
+
+format_duration() {
+    local total="$1" h m s
+    h=$(( total / 3600 ))
+    m=$(( (total % 3600) / 60 ))
+    s=$(( total % 60 ))
+    if (( h > 0 )); then
+        printf '%dh %02dm %02ds' "$h" "$m" "$s"
+    else
+        printf '%dm %02ds' "$m" "$s"
+    fi
+}
+
+cleanup() {
+    if [[ "$SUCCESS" -eq 1 || "$KEEP_TEMP_ON_ERROR" -eq 0 ]]; then
+        if [[ -n "${FRAMES_DIR:-}" && -d "$FRAMES_DIR" ]]; then
+            echo
+            echo "Cleaning temporary frames..."
+            rm -rf "$FRAMES_DIR"
+        fi
+
+        if [[ -n "${WORK_DIR:-}" && -d "$WORK_DIR" ]]; then
+            echo "Cleaning working directories..."
+            rm -rf "$WORK_DIR"
+        fi
+    else
+        echo
+        echo "NOTE: run did not complete successfully — temp work was KEPT for resume/debugging:"
+        echo "  $FRAMES_DIR"
+        echo "  $WORK_DIR"
+    fi
+}
+
+error_exit() {
+    echo
+    echo "ERROR: $1" >&2
+    cleanup
+    exit 1
+}
+
+# Called via a top-level EXIT trap (only set when -s was passed), so it
+# fires exactly once, after the very last file has been processed —
+# whether the run succeeded, partially failed, or hit an early error.
+shutdown_now() {
+    echo
+    echo "============================================================"
+    echo "-s was given: shutting down the computer in 15 seconds."
+    echo "Press Ctrl+C now to cancel."
+    echo "============================================================"
+
+    local i
+    for (( i = 15; i > 0; i-- )); do
+        echo "  Shutting down in ${i}s..."
+        sleep 1
+    done
+    echo
+
+    if command -v systemctl >/dev/null 2>&1 && systemctl poweroff 2>/dev/null; then
+        return
+    fi
+
+    if command -v shutdown >/dev/null 2>&1 && shutdown -h now 2>/dev/null; then
+        return
+    fi
+
+    echo "WARNING: could not shut down automatically (no permission, or no" >&2
+    echo "systemctl/shutdown available). Shut the computer down manually." >&2
+}
+
+# Always fires exactly once, when the whole script exits (normal end,
+# a per-file failure in single-file mode, or the end of an ALL batch
+# regardless of how many files failed). Prints the total run time,
+# then shuts down if -s was given.
+final_report() {
+    local total_elapsed=$(( $(date +%s) - TOTAL_START_TIME ))
+    echo
+    echo "============================================================"
+    echo "Total processing time: $(format_duration "$total_elapsed")"
+    echo "============================================================"
+
+    if (( SHUTDOWN )); then
+        shutdown_now
+    fi
+}
+
+run_upscale_stage() {
+    local INPUT_STAGE="$1"
+    local OUTPUT_STAGE="$2"
+    local STAGE_NUM="$3"
+
+    mkdir -p "$OUTPUT_STAGE"
+
+    local STAGE_WORK="$WORK_DIR/stage_${STAGE_NUM}"
+    rm -rf "$STAGE_WORK"
+    mkdir -p "$STAGE_WORK"
+
+    local -a FRAMES
+    mapfile -t FRAMES < <(
+        find "$INPUT_STAGE" -maxdepth 1 -type f -name 'frame_*.png' | sort
+    )
+
+    local TOTAL="${#FRAMES[@]}"
+    if (( TOTAL == 0 )); then
+        error_exit "No PNG frames found in: $INPUT_STAGE"
+    fi
+
+    echo
+    echo "Stage $STAGE_NUM: ${INPUT_STAGE##*/} -> ${OUTPUT_STAGE##*/}"
+    echo "Frames: $TOTAL"
+    echo "Workers: $WORKERS"
+    echo "Real-ESRGAN jobs per worker: $JOBS"
+
+    local EXISTING
+    EXISTING="$(find "$OUTPUT_STAGE" -maxdepth 1 -type f -name 'frame_*.png' | wc -l)"
+    if (( EXISTING == TOTAL )); then
+        echo "Stage $STAGE_NUM already complete; skipping."
+        return 0
+    fi
+
+    local WORKER FRAME_INDEX FRAME BASE INPUT_DIR OUTPUT_DIR LIST_FILE
+    local -a PIDS=()
+    local -a WORKER_IDS=()
+
+    # Each worker receives a disjoint set of frames.
+    # No claims, locks, or shared input/output directories are needed.
+    for (( WORKER=1; WORKER<=WORKERS; WORKER++ )); do
+        INPUT_DIR="$STAGE_WORK/worker_${WORKER}/input"
+        OUTPUT_DIR="$STAGE_WORK/worker_${WORKER}/output"
+        LIST_FILE="$STAGE_WORK/worker_${WORKER}/list.txt"
+
+        mkdir -p "$INPUT_DIR" "$OUTPUT_DIR"
+        : > "$LIST_FILE"
+
+        for (( FRAME_INDEX=WORKER-1; FRAME_INDEX<TOTAL; FRAME_INDEX+=WORKERS )); do
+            FRAME="${FRAMES[$FRAME_INDEX]}"
+            BASE="$(basename "$FRAME")"
+
+            # Resume support: already published output is skipped.
+            if [[ -f "$OUTPUT_STAGE/$BASE" ]]; then
+                continue
+            fi
+
+            printf '%s\n' "$BASE" >> "$LIST_FILE"
+
+            # Hard-link the PNG when possible. This does not duplicate the data.
+            if ! ln "$FRAME" "$INPUT_DIR/$BASE" 2>/dev/null; then
+                cp -p "$FRAME" "$INPUT_DIR/$BASE"
+            fi
+        done
+
+        if [[ ! -s "$LIST_FILE" ]]; then
+            continue
+        fi
+
+        echo "Worker $WORKER: $(wc -l < "$LIST_FILE") frames"
+
+        local LOG_FILE="$STAGE_WORK/worker_${WORKER}/realesrgan.log"
+
+        (
+            set -e
+
+            # Stagger startup so simultaneous workers don't both call
+            # vkCreateDevice on the same GPU at the exact same instant.
+            if (( WORKER_STAGGER_SECONDS > 0 && WORKER > 1 )); then
+                sleep "$(( (WORKER - 1) * WORKER_STAGGER_SECONDS ))"
+            fi
+
+            local CURRENT_TILE="$TILE"
+            local -a TTA_FLAG=()
+            if (( TTA )); then
+                TTA_FLAG=(-x)
+            fi
+
+            local ATTEMPT=1
+            while :; do
+                : > "$LOG_FILE"
+
+                local RC=0
+                "$REALESRGAN" \
+                    -i "$INPUT_DIR" \
+                    -o "$OUTPUT_DIR" \
+                    -m "$MODELS" \
+                    -n "$MODEL_NAME" \
+                    -s "$UPSCALE_FACTOR" \
+                    -g "$GPU" \
+                    -t "$CURRENT_TILE" \
+                    -j "$JOBS" \
+                    -f png \
+                    -v \
+                    "${TTA_FLAG[@]}" \
+                    > "$LOG_FILE" 2>&1 || RC=$?
+
+                if (( RC == 0 )); then
+                    break
+                fi
+
+                # Out-of-VRAM is deterministic at a given tile size — retrying
+                # with the same params would just fail again. Shrink the tile
+                # instead; this doesn't count against WORKER_RETRIES.
+                #
+                # realesrgan-ncnn-vulkan doesn't always exit cleanly on OOM —
+                # it can segfault (exit code 139) right after, and the crash
+                # sometimes kills it before "vkAllocateMemory failed" is even
+                # flushed to the log. So treat a signal-killed process (128+N)
+                # as an OOM suspect too, not just a matching log line.
+                if (( RC > 128 )) || grep -qiE 'vkAllocateMemory failed|out of device memory|VK_ERROR_OUT_OF_DEVICE_MEMORY|bad_alloc' "$LOG_FILE"; then
+                    if (( CURRENT_TILE > MIN_TILE )); then
+                        local NEW_TILE=$(( CURRENT_TILE - TILE_STEP ))
+                        if (( NEW_TILE < MIN_TILE )); then
+                            NEW_TILE="$MIN_TILE"
+                        fi
+                        echo "Worker $WORKER: crashed/OOM (exit $RC) at tile=$CURRENT_TILE, retrying with tile=$NEW_TILE..." >&2
+                        CURRENT_TILE="$NEW_TILE"
+                        sleep 2
+                        continue
+                    fi
+                    echo "Worker $WORKER: still failing (exit $RC) at the minimum tile size ($MIN_TILE) — likely not a tile-size issue." >&2
+                    exit 1
+                fi
+
+                if (( ATTEMPT >= WORKER_RETRIES )); then
+                    echo "Worker $WORKER: realesrgan-ncnn-vulkan failed after $ATTEMPT attempt(s)" >&2
+                    exit 1
+                fi
+
+                echo "Worker $WORKER: attempt $ATTEMPT failed, retrying in $((ATTEMPT * 3))s..." >&2
+                sleep "$((ATTEMPT * 3))"
+                ATTEMPT=$((ATTEMPT + 1))
+            done
+
+            # Do not publish partial results. Verify the complete worker batch.
+            while IFS= read -r BASE; do
+                if [[ ! -f "$OUTPUT_DIR/$BASE" ]]; then
+                    echo "Worker $WORKER: missing output $BASE" >&2
+                    exit 1
+                fi
+            done < "$LIST_FILE"
+
+            while IFS= read -r BASE; do
+                mv -f "$OUTPUT_DIR/$BASE" "$OUTPUT_STAGE/$BASE"
+            done < "$LIST_FILE"
+
+            echo "Worker $WORKER: complete"
+        ) &
+
+        PIDS+=("$!")
+        WORKER_IDS+=("$WORKER")
+    done
+
+    local FAILED=0
+    local IDX FAILED_LOG
+
+    for IDX in "${!PIDS[@]}"; do
+        if ! wait "${PIDS[$IDX]}"; then
+            echo "ERROR: Worker ${WORKER_IDS[$IDX]} failed during stage $STAGE_NUM." >&2
+            FAILED_LOG="$STAGE_WORK/worker_${WORKER_IDS[$IDX]}/realesrgan.log"
+            if [[ -f "$FAILED_LOG" ]]; then
+                echo "---- last output from worker ${WORKER_IDS[$IDX]} (${FAILED_LOG}) ----" >&2
+                tail -n 30 "$FAILED_LOG" >&2
+                echo "----------------------------------------------------------------" >&2
+            fi
+            FAILED=1
+        fi
+    done
+
+    if (( FAILED != 0 )); then
+        if (( WORKERS > 1 )); then
+            echo >&2
+            echo "NOTE: running $WORKERS Real-ESRGAN processes on the same GPU (-g $GPU) at once can trigger" >&2
+            echo "'vkCreateDevice failed' when two processes initialize Vulkan at nearly the same instant." >&2
+            echo "A startup stagger and automatic retry are already built in (WORKER_STAGGER_SECONDS," >&2
+            echo "WORKER_RETRIES at the top of the script). If it still fails consistently, set WORKERS=1." >&2
+        fi
+        error_exit "One or more Real-ESRGAN workers failed during stage $STAGE_NUM. Temp work kept at: $STAGE_WORK"
+    fi
+
+    EXISTING="$(find "$OUTPUT_STAGE" -maxdepth 1 -type f -name 'frame_*.png' | wc -l)"
+    if (( EXISTING != TOTAL )); then
+        error_exit "Stage $STAGE_NUM incomplete: expected $TOTAL frames, found $EXISTING."
+    fi
+
+    echo "Stage $STAGE_NUM complete: $EXISTING/$TOTAL frames."
+}
+
+# ============================================================
+# Process a single video file end-to-end
+# ============================================================
+# Meant to be invoked inside its own subshell by the caller, e.g.
+#   ( process_video "$FILE" )
+# so that error_exit's "exit 1" only ends that one file's job and
+# the cleanup trap only cleans up that one file's temp dirs.
+
+process_video() {
+    local INPUT="$1"
+    local FILE_START_TIME
+    FILE_START_TIME="$(date +%s)"
+
+    trap cleanup EXIT
+    SUCCESS=0
+
+    if [[ ! -f "$INPUT" ]]; then
+        error_exit "Input file does not exist: $INPUT"
+    fi
+
+    # --------------------------------------------------------
+    # Paths
+    # --------------------------------------------------------
+
+    INPUT_ABS="$(realpath "$INPUT")"
+    INPUT_DIR="$(dirname "$INPUT_ABS")"
+    INPUT_NAME="$(basename "$INPUT_ABS")"
+    INPUT_BASE="${INPUT_NAME%.*}"
+
+    OUTPUT="$INPUT_DIR/${INPUT_BASE}_${TARGET_LABEL}.mp4"
+
+    FRAMES_DIR="$INPUT_DIR/.${INPUT_BASE}_frames"
+    WORK_DIR="$INPUT_DIR/.${INPUT_BASE}_${TARGET_LABEL}_work"
+
+    echo
+    echo "============================================================"
+    echo "$INPUT_NAME -> $TARGET_LABEL"
+    echo "============================================================"
+
+    if [[ -f "$OUTPUT" ]]; then
+        echo "Output already exists, skipping: $OUTPUT"
+        SUCCESS=1
+        return 0
+    fi
+
+    # --------------------------------------------------------
+    # Source information
+    # --------------------------------------------------------
+
+    DURATION="$(ffprobe -v error \
+        -show_entries format=duration \
+        -of csv=p=0 \
+        "$INPUT_ABS")"
+
+    if [[ -z "$DURATION" ]]; then
+        error_exit "Could not determine source duration."
+    fi
+
+    RESOLUTION="$(ffprobe -v error \
+        -select_streams v:0 \
+        -show_entries stream=width,height \
+        -of csv=p=0 \
+        "$INPUT_ABS")"
+
+    if [[ -z "$RESOLUTION" ]]; then
+        error_exit "Could not determine source resolution."
+    fi
+
+    IFS=',' read -r WIDTH HEIGHT <<< "$RESOLUTION"
+
+    # --------------------------------------------------------
+    # Work out the actual output size for THIS file.
+    #
+    # TARGET_WIDTH/TARGET_HEIGHT (from the tier picked on the
+    # command line, e.g. 4k = 3840x2160) describe a landscape
+    # pixel budget. Forcing every source into exactly that box
+    # would stretch portrait/odd-aspect clips. Instead: pick the
+    # box in the source's own orientation, then fit the source's
+    # exact aspect ratio inside it (no cropping, no distortion).
+    # --------------------------------------------------------
+
+    local LONG_EDGE SHORT_EDGE BOX_WIDTH BOX_HEIGHT
+    if (( TARGET_WIDTH >= TARGET_HEIGHT )); then
+        LONG_EDGE="$TARGET_WIDTH"
+        SHORT_EDGE="$TARGET_HEIGHT"
+    else
+        LONG_EDGE="$TARGET_HEIGHT"
+        SHORT_EDGE="$TARGET_WIDTH"
+    fi
+
+    if (( WIDTH >= HEIGHT )); then
+        # Landscape or square source.
+        BOX_WIDTH="$LONG_EDGE"
+        BOX_HEIGHT="$SHORT_EDGE"
+    else
+        # Portrait source.
+        BOX_WIDTH="$SHORT_EDGE"
+        BOX_HEIGHT="$LONG_EDGE"
+    fi
+
+    local OUT_WIDTH OUT_HEIGHT
+    read -r OUT_WIDTH OUT_HEIGHT <<< "$(python3 -c "
+w, h = $WIDTH, $HEIGHT
+bw, bh = $BOX_WIDTH, $BOX_HEIGHT
+scale = min(bw / w, bh / h)
+ow, oh = round(w * scale), round(h * scale)
+# libx264/yuv420p needs even dimensions
+if ow % 2: ow -= 1
+if oh % 2: oh -= 1
+print(ow, oh)
+")"
+
+    echo "Source: ${WIDTH}x${HEIGHT}  ->  Output: ${OUT_WIDTH}x${OUT_HEIGHT} (aspect ratio preserved, fit within ${TARGET_LABEL})"
+
+    # --------------------------------------------------------
+    # Decide how many 2x ESRGAN stages are required
+    # --------------------------------------------------------
+
+    local CURRENT_WIDTH="$WIDTH"
+    local CURRENT_HEIGHT="$HEIGHT"
+    local STAGES=0
+
+    while (( CURRENT_WIDTH < OUT_WIDTH || CURRENT_HEIGHT < OUT_HEIGHT )); do
+        CURRENT_WIDTH=$((CURRENT_WIDTH * UPSCALE_FACTOR))
+        CURRENT_HEIGHT=$((CURRENT_HEIGHT * UPSCALE_FACTOR))
+        STAGES=$((STAGES + 1))
+    done
+
+    if (( STAGES == 0 )); then
+        echo "Source is already at or above the computed output resolution."
+        echo "A final exact resize will still be applied to $OUT_WIDTH x $OUT_HEIGHT."
+    fi
+
+    # --------------------------------------------------------
+    # Create directories
+    # --------------------------------------------------------
+
+    mkdir -p "$FRAMES_DIR"
+    mkdir -p "$WORK_DIR"
+
+    # Remove stale claim markers from an interrupted previous run.
+    find "$WORK_DIR" -type f -name '*.claim' -delete 2>/dev/null || true
+
+    # --------------------------------------------------------
+    # Extract frames (single process, intentionally)
+    # --------------------------------------------------------
+
+    echo "Step 1/3 - Extracting frames..."
+
+    local EXISTING_FRAMES
+    EXISTING_FRAMES="$(find "$FRAMES_DIR" -type f -name 'frame_*.png' | wc -l)"
+
+    if [[ "$EXISTING_FRAMES" -eq 0 ]]; then
+        ffmpeg -hide_banner -loglevel error \
+            -i "$INPUT_ABS" \
+            -vsync 0 \
+            "$FRAMES_DIR/frame_%06d.png"
+    else
+        echo "Found $EXISTING_FRAMES existing extracted frames — reusing them."
+    fi
+
+    local FRAME_COUNT
+    FRAME_COUNT="$(find "$FRAMES_DIR" -type f -name 'frame_*.png' | wc -l)"
+
+    if [[ "$FRAME_COUNT" -eq 0 ]]; then
+        error_exit "No frames were extracted."
+    fi
+
+    FPS="$(python3 -c "print($FRAME_COUNT / $DURATION)")"
+
+    # --------------------------------------------------------
+    # Run all upscale stages
+    # --------------------------------------------------------
+
+    echo "Step 2/3 - Running $STAGES upscale stage(s)..."
+
+    local STAGE_INPUT_DIR="$FRAMES_DIR"
+
+    if (( STAGES > 0 )); then
+        local STAGE STAGE_OUTPUT_DIR
+        for (( STAGE=1; STAGE<=STAGES; STAGE++ )); do
+            STAGE_OUTPUT_DIR="$WORK_DIR/upscaled_stage_${STAGE}"
+            run_upscale_stage "$STAGE_INPUT_DIR" "$STAGE_OUTPUT_DIR" "$STAGE"
+            STAGE_INPUT_DIR="$STAGE_OUTPUT_DIR"
+        done
+    else
+        echo "No upscale stages needed."
+    fi
+
+    local FINAL_FRAMES_DIR="$STAGE_INPUT_DIR"
+
+    # --------------------------------------------------------
+    # Assemble final video
+    # --------------------------------------------------------
+
+    echo
+    echo "Step 3/3 - Encoding final video..."
+
+    local HAS_AUDIO
+    HAS_AUDIO="$(ffprobe -v error -select_streams a:0 \
+        -show_entries stream=index -of csv=p=0 \
+        "$INPUT_ABS" 2>/dev/null || true)"
+
+    local -a FFMPEG_ARGS=(
+        -hide_banner -loglevel error -y
+        -framerate "$FPS"
+        -i "$FINAL_FRAMES_DIR/frame_%06d.png"
+    )
+
+    if [[ -n "$HAS_AUDIO" ]]; then
+        FFMPEG_ARGS+=(-i "$INPUT_ABS" -map 0:v:0 -map 1:a:0 -c:a copy)
+    else
+        FFMPEG_ARGS+=(-map 0:v:0)
+    fi
+
+    FFMPEG_ARGS+=(
+        -vf "scale=${OUT_WIDTH}:${OUT_HEIGHT}:flags=lanczos"
+        -c:v libx264
+        -preset "$PRESET"
+        -crf "$CRF"
+        -pix_fmt yuv420p
+        -movflags +faststart
+        "$OUTPUT"
+    )
+
+    if ! ffmpeg "${FFMPEG_ARGS[@]}"; then
+        error_exit "ffmpeg failed while encoding the final video."
+    fi
+
+    if [[ ! -s "$OUTPUT" ]]; then
+        error_exit "Final video was not created: $OUTPUT"
+    fi
+
+    SUCCESS=1
+
+    local FILE_ELAPSED=$(( $(date +%s) - FILE_START_TIME ))
+
+    echo
+    echo "Done: $OUTPUT"
+    echo "Processing time for this file: $(format_duration "$FILE_ELAPSED")"
+}
+
+# ============================================================
+# Arguments
+# ============================================================
+
+SHUTDOWN=0
+ARGS=()
+for ARG in "$@"; do
+    if [[ "$ARG" == "-s" ]]; then
+        SHUTDOWN=1
+    else
+        ARGS+=("$ARG")
+    fi
+done
+set -- "${ARGS[@]}"
+
+if [[ $# -lt 2 || $# -gt 3 ]]; then
+    echo
+    echo "Usage:"
+    echo "  realesrgan-4k <video.mp4> <720p|1080p|2k|4k> [-s]"
+    echo "  realesrgan-4k ALL <720p|1080p|2k|4k> [directory] [-s]"
+    echo
+    echo "  -s   Shut down the computer after the last file finishes"
+    echo "       (15s cancellable countdown). Works in both single-file"
+    echo "       and ALL mode; can be placed anywhere in the arguments."
+    echo
+    echo "Examples:"
+    echo "  realesrgan-4k segment_012.mp4 720p"
+    echo "  realesrgan-4k segment_012.mp4 1080p"
+    echo "  realesrgan-4k segment_012.mp4 2k"
+    echo "  realesrgan-4k segment_012.mp4 4k -s"
+    echo "  realesrgan-4k ALL 4k                 # every video in the current folder"
+    echo "  realesrgan-4k ALL 1080p ./clips       # every video in ./clips"
+    echo "  realesrgan-4k ALL 4k -s               # process all, then shut down"
+    echo
+    exit 1
+fi
+
+INPUT_ARG="$1"
+TARGET_RAW="${2,,}"
+SEARCH_DIR="${3:-.}"
+
+case "$TARGET_RAW" in
+    720p)
+        TARGET_WIDTH=1280
+        TARGET_HEIGHT=720
+        TARGET_LABEL="720p"
+        ;;
+    1080p|1080)
+        TARGET_WIDTH=1920
+        TARGET_HEIGHT=1080
+        TARGET_LABEL="1080p"
+        ;;
+    2k|1440p|1440)
+        TARGET_WIDTH=2560
+        TARGET_HEIGHT=1440
+        TARGET_LABEL="2k"
+        ;;
+    4k|2160p|2160)
+        TARGET_WIDTH=3840
+        TARGET_HEIGHT=2160
+        TARGET_LABEL="4k"
+        ;;
+    *)
+        error_exit "Invalid target '$2'. Use: 720p, 1080p, 2k or 4k."
+        ;;
+esac
+
+# ============================================================
+# Dependencies
+# ============================================================
+
+for cmd in ffmpeg ffprobe realpath python3 find sort basename mkdir rm mv ln; do
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+        error_exit "Required command not found: $cmd"
+    fi
+done
+
+if [[ ! -x "$REALESRGAN" ]]; then
+    error_exit "Real-ESRGAN executable not found:\n$REALESRGAN"
+fi
+
+if [[ ! -d "$MODELS" ]]; then
+    error_exit "Real-ESRGAN models directory not found:\n$MODELS"
+fi
+
+if [[ ! -f "$MODELS/$MODEL_NAME.param" || ! -f "$MODELS/$MODEL_NAME.bin" ]]; then
+    error_exit "Required model $MODEL_NAME (.param/.bin) was not found in:\n$MODELS"
+fi
+
+# ============================================================
+# Build the list of files to process
+# ============================================================
+
+BATCH_MODE=0
+VIDEO_FILES=()
+
+if [[ "${INPUT_ARG,,}" == "all" ]]; then
+    BATCH_MODE=1
+
+    if [[ ! -d "$SEARCH_DIR" ]]; then
+        error_exit "Directory does not exist: $SEARCH_DIR"
+    fi
+
+    FIND_EXPR=()
+    for EXT in "${VIDEO_EXTENSIONS[@]}"; do
+        if (( ${#FIND_EXPR[@]} > 0 )); then
+            FIND_EXPR+=(-o)
+        fi
+        FIND_EXPR+=(-iname "*.${EXT}")
+    done
+
+    mapfile -t CANDIDATES < <(
+        find "$SEARCH_DIR" -maxdepth 1 -type f \( "${FIND_EXPR[@]}" \) | sort
+    )
+
+    for FILE in "${CANDIDATES[@]}"; do
+        BASENAME="$(basename "$FILE")"
+        # Skip files that already look like this script's own output
+        # (e.g. clip_1080p.mp4), so re-running ALL doesn't re-upscale
+        # results from a previous run.
+        if [[ "$BASENAME" =~ _(720p|1080p|2k|4k)\.[^.]+$ ]]; then
+            continue
+        fi
+        VIDEO_FILES+=("$FILE")
+    done
+
+    if (( ${#VIDEO_FILES[@]} == 0 )); then
+        error_exit "No video files found in: $SEARCH_DIR"
+    fi
+
+    echo "Found ${#VIDEO_FILES[@]} video file(s) in $SEARCH_DIR to convert to $TARGET_LABEL:"
+    printf '  %s\n' "${VIDEO_FILES[@]}"
+else
+    if [[ ! -f "$INPUT_ARG" ]]; then
+        error_exit "Input file does not exist: $INPUT_ARG"
+    fi
+    VIDEO_FILES=("$INPUT_ARG")
+fi
+
+# ============================================================
+# Process each file
+# ============================================================
+
+TOTAL_START_TIME="$(date +%s)"
+
+if (( SHUTDOWN )); then
+    echo "Shutdown after completion: enabled (-s)"
+fi
+trap final_report EXIT
+
+TOTAL_JOBS="${#VIDEO_FILES[@]}"
+JOB_NUM=0
+FAILED_FILES=()
+
+for FILE in "${VIDEO_FILES[@]}"; do
+    JOB_NUM=$((JOB_NUM + 1))
+
+    echo
+    echo "############################################################"
+    echo "# File $JOB_NUM/$TOTAL_JOBS: $FILE"
+    echo "############################################################"
+
+    # Each file gets its own subshell: error_exit's "exit 1" and the
+    # cleanup trap only affect that file, so one failure doesn't stop
+    # the rest of the batch.
+    if ( process_video "$FILE" ); then
+        :
+    else
+        echo "FAILED: $FILE" >&2
+        FAILED_FILES+=("$FILE")
+        if [[ "$BATCH_MODE" -eq 0 ]]; then
+            exit 1
+        fi
+    fi
+done
+
+if [[ "$BATCH_MODE" -eq 1 ]]; then
+    echo
+    echo "============================================================"
+    echo "Summary: $((TOTAL_JOBS - ${#FAILED_FILES[@]}))/$TOTAL_JOBS succeeded."
+    if (( ${#FAILED_FILES[@]} > 0 )); then
+        echo "Failed files:"
+        printf '  %s\n' "${FAILED_FILES[@]}"
+        exit 1
+    fi
+fi
